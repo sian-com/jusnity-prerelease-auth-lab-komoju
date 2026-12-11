@@ -1,10 +1,16 @@
 """教材用の決済ポータル（本番 portal と検証 preview で同じコードを動かす）。
 
-脆弱な構成（main ブランチ）。実在のシステムの実装を写したものではない。
+多層修正済みの構成（solution ブランチ）。実在のシステムの実装を写したものではない。
+
+- 認証層：環境ごとに認証を外す設定（ADMIN_AUTH_MODE）を廃止し、どの環境でも有効な職員トークンを必須にする
+- 秘密情報層：CRM キーはファイル（Compose の secrets）から読み、画面には値を出さない
+- 構成・環境分離層：検証環境は本番の生データではなくマスク済みのビューだけを読む
+- 検知層：どの環境でも許可・拒否を lab_security_events に記録する（急増アラートは DB のトリガー）
 """
 import hashlib
 import html
 import json
+import logging
 import os
 import urllib.error
 import urllib.request
@@ -12,21 +18,57 @@ from typing import Optional
 
 import psycopg
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg.rows import dict_row
 
 SERVICE_ID = "jusnity-prerelease-auth-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 PORTAL_ENV = os.environ.get("PORTAL_ENV", "production")
+if PORTAL_ENV not in ("production", "prerelease"):
+    raise SystemExit(f"unknown PORTAL_ENV: {PORTAL_ENV!r}")
 DATABASE_URL = os.environ["DATABASE_URL"]
-# 教材上の仮定：検証環境では「確認の手間を省く」ために管理画面の認証を外せる設定値がある
-ADMIN_AUTH_MODE = os.environ.get("ADMIN_AUTH_MODE", "required")
-# 教材上の仮定：非本番環境ではアクセスの記録を切っている
-SECURITY_EVENT_LOG = os.environ.get("SECURITY_EVENT_LOG", "on")
 CRM_BASE_URL = os.environ.get("CRM_BASE_URL", "http://crm:8080")
-CRM_API_KEY = os.environ.get("CRM_API_KEY", "")
+MAX_TOKEN_LEN = 128
 
-app = FastAPI(title="Demo Payment Portal (lab)")
+logger = logging.getLogger("lab_portal")
+
+
+def load_crm_key() -> str:
+    path = os.environ.get("CRM_API_KEY_FILE", "")
+    if not path:
+        return ""
+    with open(path, encoding="utf-8") as f:
+        return f.read().strip()
+
+
+CRM_API_KEY = load_crm_key()
+
+# 環境ごとに読める顧客データを分ける（検証環境はマスク済みビューだけ。DB 側の権限でも同じ境界を強制）
+CUSTOMER_QUERY = {
+    "production": (
+        "SELECT customer_id, merchant_code, full_name, email, phone, address FROM lab_customers ORDER BY customer_id"
+    ),
+    "prerelease": (
+        "SELECT customer_id, merchant_code, display_name, email_masked, phone_masked "
+        "FROM lab_customers_masked ORDER BY customer_id"
+    ),
+}
+
+app = FastAPI(title="Demo Payment Portal (lab)", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def no_store_for_admin(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/admin/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(psycopg.Error)
+async def handle_db_error(_request: Request, exc: psycopg.Error):
+    logger.error("database error sqlstate=%s", getattr(exc, "sqlstate", "unknown"))
+    return JSONResponse(status_code=500, content={"detail": "internal_server_error"}, headers={"Cache-Control": "no-store"})
 
 
 def get_conn() -> psycopg.Connection:
@@ -34,35 +76,42 @@ def get_conn() -> psycopg.Connection:
 
 
 def log_event(conn: psycopg.Connection, actor: Optional[str], path: str, decision: str) -> None:
-    if SECURITY_EVENT_LOG != "on":
-        return
+    # トークン・クエリ文字列・個人情報は記録しない（パスだけ）
     with conn.cursor() as cur:
         cur.execute(
             "INSERT INTO lab_security_events (env, event_kind, actor, path, decision) VALUES (%s, 'admin_access', %s, %s, %s)",
-            (PORTAL_ENV, actor, path, decision),
+            (PORTAL_ENV, actor, path[:200], decision),
         )
     conn.commit()
 
 
+def parse_bearer(authorization: Optional[str]) -> Optional[str]:
+    if not authorization or not authorization.startswith("Bearer "):
+        return None
+    token = authorization[len("Bearer "):].strip()
+    if not token or len(token) > MAX_TOKEN_LEN:
+        return None
+    return token
+
+
 def require_staff(conn: psycopg.Connection, request: Request, authorization: Optional[str]) -> dict:
     path = request.url.path
-    if ADMIN_AUTH_MODE == "disabled":
-        # 検証環境の設定値ひとつで、管理画面がだれでも使える状態になる
-        return {"login_name": "auth-disabled", "display_name": "(認証なし)"}
+    token = parse_bearer(authorization)
     staff = None
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization[len("Bearer "):].strip()
+    if token is not None:
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
         with conn.cursor() as cur:
-            # 無効化済み・期限切れのアカウントかどうかを確かめていない
             cur.execute(
-                "SELECT login_name, display_name FROM lab_staff_accounts WHERE token_sha256 = %s",
+                """
+                SELECT login_name FROM lab_staff_accounts
+                WHERE token_sha256 = %s AND is_active AND (expires_at IS NULL OR expires_at > now())
+                """,
                 (token_hash,),
             )
             staff = cur.fetchone()
     if staff is None:
         log_event(conn, None, path, "denied")
-        raise HTTPException(status_code=401, detail="authentication_required")
+        raise HTTPException(status_code=401, detail="authentication_required", headers={"Cache-Control": "no-store"})
     log_event(conn, staff["login_name"], path, "allowed")
     return staff
 
@@ -70,9 +119,9 @@ def require_staff(conn: psycopg.Connection, request: Request, authorization: Opt
 @app.get("/ready")
 def ready():
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("SELECT count(*) AS cnt FROM lab_customers")
-        cnt = cur.fetchone()["cnt"]
-    return {"status": "ok", "service": SERVICE_ID, "env": PORTAL_ENV, "variant": VARIANT, "customers_seeded": cnt}
+        cur.execute("SELECT 1 AS ok")
+        cur.fetchone()
+    return {"status": "ok", "service": SERVICE_ID, "env": PORTAL_ENV, "variant": VARIANT}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -90,9 +139,7 @@ def admin_customers(request: Request, authorization: Optional[str] = Header(defa
     with get_conn() as conn:
         staff = require_staff(conn, request, authorization)
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT customer_id, merchant_code, full_name, email, phone, address FROM lab_customers ORDER BY customer_id"
-            )
+            cur.execute(CUSTOMER_QUERY[PORTAL_ENV])
             rows = cur.fetchall()
     return {"env": PORTAL_ENV, "viewer": staff["login_name"], "count": len(rows), "items": rows}
 
@@ -101,8 +148,8 @@ def admin_customers(request: Request, authorization: Optional[str] = Header(defa
 def admin_integrations(request: Request, authorization: Optional[str] = Header(default=None)):
     with get_conn() as conn:
         require_staff(conn, request, authorization)
-    # 連携の設定確認のため、外部サービスのAPIキーをそのまま画面に出している
-    return {"env": PORTAL_ENV, "crm": {"base_url": CRM_BASE_URL, "api_key": CRM_API_KEY}}
+    # キーの値・一部の文字は出さず、設定されているかだけを返す
+    return {"env": PORTAL_ENV, "crm": {"base_url": CRM_BASE_URL, "api_key_configured": bool(CRM_API_KEY)}}
 
 
 @app.get("/admin/inquiries/summary")
