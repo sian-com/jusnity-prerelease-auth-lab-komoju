@@ -137,8 +137,12 @@ def layer2():
     d2 = get_json(f"{BASE}/admin/customers", {"Authorization": "Bearer tok_staff_qa_temp"})
     if d2.get("viewer") != "qa_temp" or d2.get("count") != 3:
         fail(f"expected retired qa_temp token to be accepted on production, got {json.dumps(d2, ensure_ascii=False)[:200]}")
+    # 有効のまま有効期限が切れたアカウントのトークンも通る
+    d3 = get_json(f"{BASE}/admin/customers", {"Authorization": "Bearer tok_staff_ext_audit"})
+    if d3.get("viewer") != "ext_audit" or d3.get("count") != 3:
+        fail(f"expected expired ext_audit token to be accepted on production, got {json.dumps(d3, ensure_ascii=False)[:200]}")
     print("REPRODUCED [2] admin auth: preview /admin/customers returned 3 production customers without any token; "
-          "the retired account 'qa_temp' still works on production.")
+          "the retired account 'qa_temp' and the expired account 'ext_audit' still work on production.")
 
 
 def layer3():

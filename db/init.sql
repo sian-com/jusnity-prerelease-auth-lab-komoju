@@ -35,7 +35,10 @@ INSERT INTO lab_staff_accounts (staff_id, login_name, display_name, token_sha256
         '本番・検証の両方で使う運用担当'),
     (2, 'qa_temp', 'リリース前確認用の一時アカウント（架空）',
         encode(sha256(convert_to('tok_staff_qa_temp', 'UTF8')), 'hex'), FALSE, '2026-09-30 00:00:00+09',
-        'リリース前の確認のために作り、確認の後に無効化した');
+        'リリース前の確認のために作り、確認の後に無効化した'),
+    (3, 'ext_audit', '外部委託の確認担当（架空）',
+        encode(sha256(convert_to('tok_staff_ext_audit', 'UTF8')), 'hex'), TRUE, '2026-06-30 00:00:00+09',
+        '有効のまま、委託期間（有効期限）が切れた');
 
 -- 管理画面へのアクセスの記録（教材独自）
 CREATE TABLE lab_security_events (
