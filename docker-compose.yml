@@ -5,14 +5,18 @@ name: jusnity-lab-d37-solution
 services:
   db:
     image: postgres:16-alpine
+    # 接続元の制限：スーパーユーザーは db コンテナの中だけ、アプリのロールは決まったコンテナからだけ（db/pg_hba.conf）
+    command: ["postgres", "-c", "hba_file=/etc/postgresql/pg_hba.conf"]
     environment:
       POSTGRES_DB: lab_portal
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - ./db/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
     networks:
-      - backend
+      backend:
+        ipv4_address: 10.237.37.10
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_portal"]
       interval: 2s
@@ -50,8 +54,9 @@ services:
       crm:
         condition: service_started
     networks:
-      - edge
-      - backend
+      edge: {}
+      backend:
+        ipv4_address: 10.237.37.20
     ports:
       - "127.0.0.1:${LAB_PORT:-21900}:8000"
 
@@ -66,12 +71,17 @@ services:
       db:
         condition: service_healthy
     networks:
-      - backend
+      backend:
+        ipv4_address: 10.237.37.30
 
 networks:
   edge:
   backend:
     internal: true
+    # pg_hba.conf で接続元を絞るため、内側のネットワークだけアドレスを固定する
+    ipam:
+      config:
+        - subnet: 10.237.37.0/24
 
 secrets:
   crm_api_key_prod:

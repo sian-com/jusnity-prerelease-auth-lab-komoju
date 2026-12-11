@@ -32,8 +32,10 @@ VALID = "Bearer tok_staff_ops_sato"
 PII = (
     "山田 太郎", "佐藤 花子", "鈴木 一郎", "taro.yamada", "hanako.sato", "ichiro.suzuki",
     "090-0000-0011", "090-0000-0012", "090-0000-0013", "東京都サンプル区",
-    "伊藤 美咲", "渡辺 健太", "中村 彩", "misaki.ito", "kenta.watanabe", "090-0000-0021",
+    "伊藤 美咲", "渡辺 健太", "中村 彩", "小林 誠", "misaki.ito", "kenta.watanabe", "aya.nakamura",
+    "makoto.kobayashi", "090-0000-0021", "090-0000-0022", "090-0000-0023", "090-0000-0024", "サンプル銀行",
 )
+DB_PASS = {"lab_app": "lab_app_demo_pass", "lab_preview": "lab_preview_demo_pass", "postgres": "demo_pg_root_pass_change_me"}
 AUTH_ERR = {"detail": "authentication_required"}
 
 
@@ -122,6 +124,37 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         except psycopg.Error as e:
             res["r"][name] = {"ok": False, "state": e.sqlstate, "rows": []}
 print("LABJSON" + json.dumps(res, ensure_ascii=False))
+'''
+
+
+CONNECT = r'''
+import json, sys, psycopg
+out = {}
+for name, dsn in json.load(sys.stdin):
+    try:
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            conn.execute("SELECT 1")
+        out[name] = "connected"
+    except psycopg.Error as e:
+        # 接続時の拒否は SQLSTATE が付かないことがあるので、pg_hba による拒否は本文で 28000 とみなす
+        msg = str(e)
+        out[name] = e.sqlstate or ("28000" if ("no pg_hba.conf entry" in msg or "pg_hba.conf rejects connection" in msg) else f"{type(e).__name__}: {msg[:120]}")
+print("LABJSON" + json.dumps(out))
+'''
+
+
+def try_logins(service, roles):
+    """service コンテナから、リポジトリにある資格情報で別のロールとしてログインを試す。"""
+    dsns = [(r, f"postgresql://{r}:{DB_PASS[r]}@db:5432/lab_portal") for r in roles]
+    return labjson(dc("exec", "-T", service, "python3", "-c", CONNECT, stdin=json.dumps(dsns)).stdout, f"{service} login probe")
+
+
+COMMIT_INSERT = r'''
+import json, os, sys, psycopg
+env, path = json.load(sys.stdin)
+with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
+    conn.execute("INSERT INTO lab_security_events (env, event_kind, actor, path, decision) VALUES (%s, 'admin_access', 'forged_by_probe', %s, 'allowed')", (env, path))
+print("LABJSON" + json.dumps({"ok": True}))
 '''
 
 
@@ -248,7 +281,9 @@ def layer1():
         ("staff_update", "UPDATE lab_staff_accounts SET is_active = TRUE WHERE staff_id = 2"),
         ("create_table", "CREATE TABLE lab_probe_tmp (x int)"),
         ("masked_select", "SELECT * FROM lab_customers_masked ORDER BY customer_id"),
-        ("staff_auth_cols", "SELECT count(*) FROM lab_staff_accounts WHERE is_active"),
+        ("staff_token_hash", "SELECT token_sha256 FROM lab_staff_accounts LIMIT 1"),
+        ("staff_login_valid", "SELECT lab_staff_login(encode(sha256(convert_to('tok_staff_ops_sato', 'UTF8')), 'hex'))"),
+        ("staff_login_expired", "SELECT lab_staff_login(encode(sha256(convert_to('tok_staff_ext_audit', 'UTF8')), 'hex'))"),
     ]
     pv = probe("preview", q)
     pr = probe("portal", q)
@@ -257,17 +292,26 @@ def layer1():
     if pv["user"] == pr["user"]:
         fail(f"preview and production must use different DB credentials (both '{pv['user']}')")
     expect_denied(pv, "preview", ["raw_full_name", "raw_email", "raw_phone_address", "raw_update", "raw_delete",
-                                  "raw_insert", "staff_note", "staff_update", "create_table"])
+                                  "raw_insert", "staff_note", "staff_update", "create_table", "staff_token_hash"])
     m = pv["r"]["masked_select"]
     if not m["ok"] or len(m["rows"]) != 3:
         fail(f"preview must still read the masked view (3 rows): {m}")
     no_pii("preview masked view", json.dumps(m, ensure_ascii=False))
-    if not pv["r"]["staff_auth_cols"]["ok"]:
-        fail(f"preview must still read the auth columns of lab_staff_accounts: {pv['r']['staff_auth_cols']}")
+    for svc, res in (("preview", pv), ("portal", pr)):
+        if res["r"]["staff_login_valid"] != {"ok": True, "state": None, "rows": [["ops_sato"]]}:
+            fail(f"{svc} must resolve a valid staff token through lab_staff_login(): {res['r']['staff_login_valid']}")
+        if res["r"]["staff_login_expired"] != {"ok": True, "state": None, "rows": [["None"]]}:
+            fail(f"{svc}: lab_staff_login() must not resolve an expired account: {res['r']['staff_login_expired']}")
+    # 接続元の制限：リポジトリにあるパスワードを知っていても、別のロールではログインできない（28000）
+    for svc, roles in (("preview", ["lab_app", "postgres"]), ("portal", ["lab_preview", "postgres"])):
+        got = try_logins(svc, roles)
+        if any(got.get(r) != "28000" for r in roles):
+            fail(f"{svc}: logging in to the DB as {roles} must be rejected by pg_hba (28000), got {got}")
     # 正の対照：本番は生データを読める（ただし更新・削除・作成はできない）
     if not (pr["r"]["raw_full_name"]["ok"] and pr["r"]["raw_full_name"]["rows"] == [["山田 太郎"]]):
         fail(f"positive control: production role must read lab_customers: {pr['r']['raw_full_name']}")
-    expect_denied(pr, "portal", ["raw_update", "raw_delete", "raw_insert", "staff_note", "staff_update", "create_table"])
+    expect_denied(pr, "portal", ["raw_update", "raw_delete", "raw_insert", "staff_note", "staff_update", "create_table",
+                                 "staff_token_hash"])
 
     st, body, hdr = preview_batch([("/admin/customers", {"Authorization": VALID})])[0]
     expect_event("prerelease", "/admin/customers", "allowed", "ops_sato")
@@ -285,7 +329,8 @@ def layer1():
         fail(f"production admin response must be Cache-Control: no-store, got {hdr.get('cache-control')}")
     print(f"PASS [1]: preview has no host port (127.0.0.1:{PREVIEW_PORT} refused) and sits only on an internal network; "
           f"it connects as '{pv['user']}' (not '{pr['user']}'), raw customer columns / writes / DDL are denied (42501), "
-          "the masked view works; production still lists customers.")
+          "the masked view works; neither role reads token hashes; cross-role DB logins are refused (28000); "
+          "production still lists customers.")
 
 
 # ---------------------------------------------------------------- [2] 認証層
@@ -296,6 +341,7 @@ BAD_AUTH = [
     ("wrong_scheme", "Token tok_staff_ops_sato"),
     ("case_changed", "Bearer TOK_STAFF_OPS_SATO"),
     ("retired_account", "Bearer tok_staff_qa_temp"),
+    ("expired_account", "Bearer tok_staff_ext_audit"),
     ("too_long", "Bearer " + "x" * 200),
 ]
 ADMIN_PATHS = ["/admin/customers", "/admin/integrations", "/admin/inquiries/summary"]
@@ -318,6 +364,8 @@ def check_denied(label, st, body):
 def layer2():
     if psql("SELECT is_active::text FROM lab_staff_accounts WHERE login_name = 'qa_temp'") != "false":
         fail("precondition: retired account qa_temp must exist and be inactive")
+    if psql("SELECT (is_active AND expires_at < now())::text FROM lab_staff_accounts WHERE login_name = 'ext_audit'") != "true":
+        fail("precondition: account ext_audit must exist, be active and be past its expiry")
     cases = [(path, name, hv) for path in ADMIN_PATHS for name, hv in BAD_AUTH]
     cases.append(("/admin/customers?token=tok_staff_ops_sato", "query_token", None))
     for path, name, hv in cases:
@@ -337,7 +385,7 @@ def layer2():
     if st != 200:
         fail(f"positive control: prerelease valid token expected 200, got {st}")
     print(f"PASS [2]: {len(cases)} bad-auth requests per environment (none / empty / invalid / wrong scheme / case-changed / "
-          "retired account / oversized / query-string token) x 3 admin paths -> 401 on BOTH production and prerelease; "
+          "retired account / expired account / oversized / query-string token) x 3 admin paths -> 401 on BOTH production and prerelease; "
           "the valid staff token -> 200 on both.")
 
 
@@ -409,6 +457,15 @@ print("LABJSON" + json.dumps({"file": os.path.exists("/run/secrets/crm_api_key_p
 # ---------------------------------------------------------------- [4] 検知層
 def layer4():
     st = load_state()
+    trig = psql("SELECT coalesce(string_agg(tgname::text || ':' || tgenabled::text, ',' ORDER BY tgname), '') FROM pg_trigger "
+                "WHERE tgrelid = 'lab_security_events'::regclass AND NOT tgisinternal")
+    if trig != "lab_security_events_detect:O,lab_security_events_force_env:O":
+        fail(f"detection / env-forcing triggers must exist and be enabled on lab_security_events, got {trig!r}")
+    # 偽造の防止：どちらのロールが別の環境名を渡しても、記録の env は接続したロールから決まる
+    for svc, forged, real in (("preview", "production", "prerelease"), ("portal", "prerelease", "production")):
+        labjson(dc("exec", "-T", svc, "python3", "-c", COMMIT_INSERT, stdin=json.dumps([forged, "/lab-probe/forged-env"])).stdout,
+                f"{svc} forged insert")
+        expect_event(real, "/lab-probe/forged-env", "allowed", "forged_by_probe")
     raw = psql(
         "SELECT coalesce(json_agg(json_build_array(env, path, decision, actor) ORDER BY event_id), '[]'::json)::text "
         f"FROM lab_security_events WHERE event_id > {st['start_event']}"
@@ -461,12 +518,29 @@ def layer4():
         ("alerts_select", "SELECT count(*) FROM lab_security_alerts"),
         ("alerts_insert", "INSERT INTO lab_security_alerts (env, alert_kind, event_count, window_seconds) VALUES ('prerelease', 'x', 0, 0)"),
         ("alerts_delete", "DELETE FROM lab_security_alerts"),
+        ("alerts_update", "UPDATE lab_security_alerts SET event_count = 0"),
+        ("events_truncate", "TRUNCATE lab_security_events"),
+        ("events_disable_all", "ALTER TABLE lab_security_events DISABLE TRIGGER ALL"),
+        ("events_drop_force_env", "DROP TRIGGER lab_security_events_force_env ON lab_security_events"),
+    ]
+    oversized = [
+        ("long_path", "INSERT INTO lab_security_events (env, event_kind, actor, path, decision) "
+                      "VALUES ('prerelease', 'admin_access', NULL, repeat('x', 201), 'allowed')"),
+        ("long_actor", "INSERT INTO lab_security_events (env, event_kind, actor, path, decision) "
+                       "VALUES ('prerelease', 'admin_access', repeat('a', 65), '/x', 'allowed')"),
+        ("other_kind", "INSERT INTO lab_security_events (env, event_kind, actor, path, decision) "
+                       "VALUES ('prerelease', 'other', NULL, '/x', 'allowed')"),
     ]
     for svc in ("portal", "preview"):
         expect_denied(probe(svc, q), svc, [n for n, _ in q])
+        res = probe(svc, oversized)
+        for n, _ in oversized:
+            if res["r"][n]["ok"] or res["r"][n]["state"] != "23514":
+                fail(f"{svc}: '{n}' must be rejected by a CHECK constraint (23514), got {res['r'][n]}")
     print(f"PASS [4]: all {len(actual)} admin requests of this run were recorded 1-to-1 (env/path/decision/actor) on BOTH "
-          f"environments with no token or personal data; burst alerts: {', '.join(notes)}; app roles cannot read, change, "
-          "delete or bypass the records (42501).")
+          f"environments with no token or personal data; forged env values were overridden by the connecting role; "
+          f"burst alerts: {', '.join(notes)}; app roles cannot read, change, delete or bypass the records (42501) and "
+          "oversized/unknown values are rejected (23514).")
 
 
 {"ready": ready, "1": layer1, "2": layer2, "3": layer3, "4": layer4}[sys.argv[1]]()

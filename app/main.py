@@ -101,14 +101,10 @@ def require_staff(conn: psycopg.Connection, request: Request, authorization: Opt
     if token is not None:
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT login_name FROM lab_staff_accounts
-                WHERE token_sha256 = %s AND is_active AND (expires_at IS NULL OR expires_at > now())
-                """,
-                (token_hash,),
-            )
-            staff = cur.fetchone()
+            # 照合は DB の関数（有効かつ有効期限内のアカウントだけを返す）。アプリはハッシュの列を直接読まない
+            cur.execute("SELECT lab_staff_login(%s) AS login_name", (token_hash,))
+            row = cur.fetchone()
+            staff = row if row and row["login_name"] else None
     if staff is None:
         log_event(conn, None, path, "denied")
         raise HTTPException(status_code=401, detail="authentication_required", headers={"Cache-Control": "no-store"})
