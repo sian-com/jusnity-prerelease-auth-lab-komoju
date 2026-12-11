@@ -1,0 +1,68 @@
+name: jusnity-lab-d37-main
+
+# 教材用の脆弱な構成（main ブランチ）。127.0.0.1 にだけ公開する。
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_portal
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_portal"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  # 外部CRMの代役（教材用。本物のCRMはインターネット上のサービスという想定）
+  crm:
+    image: python:3.12-slim
+    command: ["python3", "-u", "/srv/crm_stub.py"]
+    environment:
+      CRM_ACCEPTED_KEYS: demo-crm-key-v1-shared-by-all-envs
+    volumes:
+      - ./crm/crm_stub.py:/srv/crm_stub.py:ro
+    ports:
+      - "127.0.0.1:${LAB_CRM_PORT:-21902}:8080"
+
+  # 本番環境のポータル
+  portal:
+    build: ./app
+    environment:
+      PORTAL_ENV: production
+      DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_portal
+      CRM_BASE_URL: http://crm:8080
+      CRM_API_KEY: demo-crm-key-v1-shared-by-all-envs
+      ADMIN_AUTH_MODE: required
+      SECURITY_EVENT_LOG: "on"
+    depends_on:
+      db:
+        condition: service_healthy
+      crm:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${LAB_PORT:-21900}:8000"
+
+  # 検証（プレリリース）環境：本番と同じコードを、本番DB・本番と同じ資格情報で動かしている
+  preview:
+    build: ./app
+    environment:
+      PORTAL_ENV: prerelease
+      DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_portal
+      CRM_BASE_URL: http://crm:8080
+      CRM_API_KEY: demo-crm-key-v1-shared-by-all-envs
+      # 設定の不備：確認の手間を省くため、検証環境だけ管理画面の認証を外している
+      ADMIN_AUTH_MODE: disabled
+      # 非本番なのでアクセスの記録を切っている
+      SECURITY_EVENT_LOG: "off"
+    depends_on:
+      db:
+        condition: service_healthy
+      crm:
+        condition: service_started
+    # 設定の不備：検証環境がホストの外側（＝インターネット相当）から直接届く
+    ports:
+      - "127.0.0.1:${LAB_PREVIEW_PORT:-21901}:8000"
