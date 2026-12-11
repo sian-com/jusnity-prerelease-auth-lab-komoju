@@ -362,8 +362,10 @@ def check_denied(label, st, body):
 
 
 def layer2():
-    if psql("SELECT is_active::text FROM lab_staff_accounts WHERE login_name = 'qa_temp'") != "false":
-        fail("precondition: retired account qa_temp must exist and be inactive")
+    # qa_temp は「無効化済みだが有効期限内」にしておく。期限切れだと、照合から is_active の確認だけを外しても
+    # 期限の確認で 401 になり、無効化の確認を単独で戻したことを検出できない
+    if psql("SELECT (NOT is_active AND (expires_at IS NULL OR expires_at > now()))::text FROM lab_staff_accounts WHERE login_name = 'qa_temp'") != "true":
+        fail("precondition: retired account qa_temp must exist, be inactive and not be past its expiry")
     if psql("SELECT (is_active AND expires_at < now())::text FROM lab_staff_accounts WHERE login_name = 'ext_audit'") != "true":
         fail("precondition: account ext_audit must exist, be active and be past its expiry")
     cases = [(path, name, hv) for path in ADMIN_PATHS for name, hv in BAD_AUTH]
